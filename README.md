@@ -18,6 +18,24 @@ An interactive, Discord-style animated GIF and sticker picker plugin for **Omarc
 
 ---
 
+## 🖥️ Terminal Compatibility Matrix
+
+Fastfetch uses modern terminal graphics protocols (Kitty Graphics, Sixel, and iTerm2) to render high-resolution images and GIFs:
+
+| Terminal Emulator | Image Protocol | Transparent GIF Support | Experience |
+| :--- | :---: | :---: | :--- |
+| **Kitty** | Kitty Graphics Protocol | 🟢 Full Native | **Best** (Hardware accelerated, perfect transparency) |
+| **Ghostty** | Kitty Graphics Protocol | 🟢 Full Native | **Best** (Fast, crisp borderless renders) |
+| **WezTerm** | Kitty / Sixel / iTerm2 | 🟢 Full Native | **Excellent** |
+| **Foot** | Sixel Graphics | 🟢 Full Native | **Excellent** (Fast Wayland terminal) |
+| **Konsole** *(KDE 6+)* | Kitty Graphics Protocol | 🟢 Supported | **Great** |
+| **Alacritty** *(vanilla)* | None (Text-only) | 🟡 Fallback via Chafa | Renders via Unicode half-blocks (requires `chafa`) |
+| **GNOME Terminal / Ptyxis** | None | 🟡 Fallback via Chafa | Renders via Unicode half-blocks (requires `chafa`) |
+
+> 💡 **Recommendation**: For the intended pixel-perfect, borderless aesthetic, use a modern terminal with native graphics support (**Kitty**, **Ghostty**, **Foot**, or **WezTerm**).
+
+---
+
 ## 🚀 Installation & Usage
 
 ### 🅰️ For Omarchy Users (Default Shell Plugin)
