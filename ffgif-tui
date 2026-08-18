@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Fastfetch GIF Interactive Terminal Picker (for Niri / CachyOS / Noctalia)
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MANAGER="$SCRIPT_DIR/ffgif-manager"
+
+if [[ ! -x "$MANAGER" ]]; then
+    chmod +x "$MANAGER"
+fi
+
+echo "========================================"
+echo "  🎬 Fastfetch GIF Picker (CLI / TUI)   "
+echo "========================================"
+echo ""
+
+read -rp "Enter search query (e.g. anime, cyberpunk, pixel art, cat): " query
+if [[ -z "$query" ]]; then
+    echo "No query entered. Exiting."
+    exit 0
+fi
+
+echo "Searching Tenor for '$query'..."
+results_json=$("$MANAGER" search-tenor "$query")
+
+# Extract titles / urls
+urls=($(echo "$results_json" | jq -r '.results[].url' 2>/dev/null || true))
+previews=($(echo "$results_json" | jq -r '.results[].preview' 2>/dev/null || true))
+
+if [[ ${#urls[@]} -eq 0 ]]; then
+    echo "No GIFs found for '$query'."
+    exit 1
+fi
+
+echo ""
+echo "Found ${#urls[@]} results:"
+for i in "${!urls[@]}"; do
+    printf " [%2d] %s\n" "$((i + 1))" "${urls[$i]}"
+done
+
+echo ""
+read -rp "Select a GIF number to apply (1-${#urls[@]}) or [q] to quit: " choice
+
+if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#urls[@]} )); then
+    selected_url="${urls[$((choice - 1))]}"
+    echo "Applying GIF to Fastfetch..."
+    "$MANAGER" select-url "$selected_url"
+    echo "✅ Successfully applied! Run 'fastfetch' in your terminal to see it!"
+else
+    echo "Canceled."
+fi
