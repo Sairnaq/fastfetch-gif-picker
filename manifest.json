@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "fastfetch-gif-picker",
+  "name": "Fastfetch GIF Picker",
+  "version": "0.1.0",
+  "author": "gold",
+  "description": "Browse local GIFs and star the ones Fastfetch should rotate through",
+  "kinds": ["overlay"],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "Picker.qml"
+  }
+}

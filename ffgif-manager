@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Local library and Fastfetch rotation manager for the GIF picker."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+LIBRARY = HOME / ".local/share/fastfetch-gif-picker/library"
+TRASH = HOME / ".local/share/fastfetch-gif-picker/trash"
+ACTIVE = HOME / ".config/fastfetch/gifs"
+
+
+def ensure_dirs() -> None:
+    LIBRARY.mkdir(parents=True, exist_ok=True)
+    TRASH.mkdir(parents=True, exist_ok=True)
+    ACTIVE.mkdir(parents=True, exist_ok=True)
+
+
+def gif_name(value: str) -> str:
+    name = Path(value).name
+    if name != value or not name.lower().endswith(".gif"):
+        raise ValueError("GIF name must be a single .gif filename")
+    return name
+
+
+def active_points_to_library(name: str) -> bool:
+    active = ACTIVE / name
+    target = LIBRARY / name
+    try:
+        return active.is_symlink() and active.resolve() == target.resolve()
+    except OSError:
+        return False
+
+
+def bootstrap() -> int:
+    """Move pre-existing active GIFs into the library and replace with links."""
+    ensure_dirs()
+    migrated = 0
+    for active in sorted(ACTIVE.glob("*.gif")):
+        name = gif_name(active.name)
+        library = LIBRARY / name
+        if active_points_to_library(name):
+            continue
+        if not library.exists():
+            # os.replace keeps the exact original file rather than recompressing it.
+            os.replace(active, library)
+        else:
+            active.unlink()
+        active.symlink_to(library)
+        migrated += 1
+    print(json.dumps({"migrated": migrated, "library": str(LIBRARY)}))
+    return 0
+
+
+def list_gifs() -> int:
+    ensure_dirs()
+    records = []
+    for path in sorted(LIBRARY.glob("*.gif"), key=lambda item: item.name.casefold()):
+        records.append({
+            "name": path.name,
+            "path": str(path),
+            "starred": active_points_to_library(path.name),
+        })
+    print(json.dumps(records))
+    return 0
+
+
+def toggle(name: str) -> int:
+    ensure_dirs()
+    name = gif_name(name)
+    library = LIBRARY / name
+    active = ACTIVE / name
+    if not library.is_file():
+        raise FileNotFoundError(f"Unknown library GIF: {name}")
+    if active.exists() or active.is_symlink():
+        active.unlink()
+        starred = False
+    else:
+        active.symlink_to(library)
+        starred = True
+    print(json.dumps({"name": name, "starred": starred}))
+    return 0
+
+
+def delete(name: str) -> int:
+    """Remove from rotation and move the library file to private trash."""
+    ensure_dirs()
+    name = gif_name(name)
+    library = LIBRARY / name
+    active = ACTIVE / name
+    if not library.is_file():
+        raise FileNotFoundError(f"Unknown library GIF: {name}")
+    if active.exists() or active.is_symlink():
+        active.unlink()
+    destination = TRASH / name
+    index = 2
+    while destination.exists():
+        destination = TRASH / f"{Path(name).stem}-{index}.gif"
+        index += 1
+    os.replace(library, destination)
+    print(json.dumps({"name": name, "trashed": str(destination)}))
+    return 0
+
+
+def preview(name: str) -> int:
+    name = gif_name(name)
+    path = LIBRARY / name
+    if not path.is_file():
+        raise FileNotFoundError(f"Unknown library GIF: {name}")
+    command = "fastfetch --kitty-icat " + shlex.quote(str(path)) + " --logo-width 32 --logo-height 18; read -n 1 -s -r -p 'Press any key to close'"
+    subprocess.Popen(
+        ["omarchy-launch-terminal", "bash", "-lc", command],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    print(json.dumps({"name": name, "previewing": True}))
+    return 0
+
+
+def download(url: str) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        size = int(response.headers.get("Content-Length", "0") or 0)
+        if size > 25 * 1024 * 1024:
+            raise ValueError("GIF is larger than the 25 MiB library limit")
+        data = response.read(25 * 1024 * 1024 + 1)
+    if len(data) > 25 * 1024 * 1024:
+        raise ValueError("GIF is larger than the 25 MiB library limit")
+    return data
+
+
+def filename_for(url: str) -> str:
+    raw = Path(urllib.parse.unquote(urllib.parse.urlparse(url).path)).name
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(raw).stem).strip(".-") or "gif"
+    return stem[:80] + ".gif"
+
+
+def unique_library_path(name: str) -> Path:
+    candidate = LIBRARY / name
+    index = 2
+    while candidate.exists():
+        candidate = LIBRARY / f"{Path(name).stem}-{index}.gif"
+        index += 1
+    return candidate
+
+
+def import_url(url: str, star: bool = False) -> int:
+    ensure_dirs()
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in {"https", "http"} or not parsed.netloc:
+        raise ValueError("clipboard does not contain an http(s) URL")
+
+    source_url = url
+    data = b""
+    if "tenor.com" in parsed.netloc:
+        for code in ("AAAAi", "AAAAj", "AAAAC", "AAAAM"):
+            candidate_url = re.sub(r"AAAA[a-zA-Z0-9]", code, url)
+            try:
+                candidate_data = download(candidate_url)
+                if candidate_data.startswith((b"GIF87a", b"GIF89a")):
+                    source_url = candidate_url
+                    data = candidate_data
+                    break
+            except OSError:
+                pass
+        if not data:
+            data = download(url)
+    elif "/view/" in parsed.path:
+        page = download(url).decode("utf-8", errors="ignore")
+        match_trans = re.search(r"https://media[0-9]*\.tenor\.com/(?:m/)?([A-Za-z0-9_-]+)AAAAi/([^\"?\s]+\.gif)", page)
+        match_nano = re.search(r"https://media[0-9]*\.tenor\.com/(?:m/)?([A-Za-z0-9_-]+)AAAAj/([^\"?\s]+\.gif)", page)
+        match_med = re.search(r"https://media[0-9]*\.tenor\.com/(?:m/)?([A-Za-z0-9_-]+)AAAAM/([^\"?\s]+\.gif)", page)
+        match_c = re.search(r"https://media[0-9]*\.tenor\.com/(?:m/)?([A-Za-z0-9_-]+)AAAAC/([^\"?\s]+\.gif)", page)
+        if match_trans:
+            candidate = f"https://media.tenor.com/{match_trans.group(1)}AAAAi/{match_trans.group(2)}"
+            try:
+                data = download(candidate)
+                if data.startswith((b"GIF87a", b"GIF89a")):
+                    source_url = candidate
+                else:
+                    data = b""
+            except OSError:
+                data = b""
+        else:
+            data = b""
+        if not data and match_nano:
+            candidate = f"https://media.tenor.com/{match_nano.group(1)}AAAAj/{match_nano.group(2)}"
+            try:
+                data = download(candidate)
+                if data.startswith((b"GIF87a", b"GIF89a")):
+                    source_url = candidate
+                else:
+                    data = b""
+            except OSError:
+                data = b""
+        if not data and match_med:
+            candidate = f"https://media.tenor.com/{match_med.group(1)}AAAAM/{match_med.group(2)}"
+            try:
+                data = download(candidate)
+                if data.startswith((b"GIF87a", b"GIF89a")):
+                    source_url = candidate
+                else:
+                    data = b""
+            except OSError:
+                data = b""
+        if not data and match_c:
+            candidate = f"https://media.tenor.com/{match_c.group(1)}AAAAC/{match_c.group(2)}"
+            try:
+                data = download(candidate)
+                if data.startswith((b"GIF87a", b"GIF89a")):
+                    source_url = candidate
+                else:
+                    data = b""
+            except OSError:
+                data = b""
+        if not data:
+            media = re.search(r"https://media[0-9]*\.tenor\.com/(?:m/)?[A-Za-z0-9_-]+(?:AAAAi|AAAAj|AAAAM|AAAAC)/[^\"?\s]+\.gif", page)
+            if not media:
+                raise ValueError("could not find a GIF on that Tenor page")
+            source_url = media.group(0)
+            data = download(source_url)
+    else:
+        data = download(url)
+
+    if not data.startswith((b"GIF87a", b"GIF89a")):
+        raise ValueError("the URL did not return a GIF file")
+    destination = unique_library_path(filename_for(source_url))
+    destination.write_bytes(data)
+    if star:
+        (ACTIVE / destination.name).symlink_to(destination)
+    print(json.dumps({"name": destination.name, "path": str(destination), "starred": star}))
+    return 0
+
+
+def import_clipboard() -> int:
+    url = subprocess.check_output(["wl-paste", "--no-newline"], text=True).strip()
+    return import_url(url)
+
+
+def search_tenor(query: str, page: int = 1) -> int:
+    query = query.strip()
+    page = max(1, page)
+
+    if not query:
+        trending_pages = ["trending-gifs", "popular-gifs", "memes-gifs", "reactions-gifs", "anime-gifs", "dance-gifs"]
+        target_term = trending_pages[(page - 1) % len(trending_pages)]
+        page_url = f"https://tenor.com/search/{target_term}"
+    else:
+        if page == 1:
+            page_url = "https://tenor.com/search/" + urllib.parse.quote(query.replace(" ", "-")) + "-gifs"
+        else:
+            base_url = "https://tenor.com/search/" + urllib.parse.quote(query.replace(" ", "-")) + "-gifs"
+            req = urllib.request.Request(base_url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"})
+            suggestions = []
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    html_base = resp.read().decode("utf-8", errors="ignore")
+                scripts = re.findall(r"<script[^>]*>(.*?)</script>", html_base, re.DOTALL)
+                for s in scripts:
+                    if "universal" in s:
+                        data = json.loads(s)
+                        sug_dict = data.get("searchSuggestions", {})
+                        for sk in sug_dict:
+                            suggestions.extend(sug_dict[sk].get("results", []))
+            except Exception:
+                pass
+
+            if suggestions and (page - 2) < len(suggestions):
+                term = suggestions[page - 2]
+                page_url = "https://tenor.com/search/" + urllib.parse.quote(term.replace(" ", "-")) + "-gifs"
+            else:
+                page_url = "https://tenor.com/search/" + urllib.parse.quote(query.replace(" ", "-")) + f"-gifs?page={page}"
+
+    req = urllib.request.Request(page_url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+    except Exception as e:
+        print(f"ffgif-manager: tenor search failed: {e}", file=sys.stderr)
+        print("[]")
+        return 0
+
+    records = []
+    seen = set()
+
+    # 1. Try structured JSON extraction from Tenor's embedded state
+    scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)
+    for s in scripts:
+        if "universal" in s:
+            try:
+                data = json.loads(s)
+                search = data.get("universal", {}).get("search", {})
+                for k in search:
+                    for item in search[k].get("results", []):
+                        ident = str(item.get("id") or "")
+                        if not ident or ident in seen:
+                            continue
+                        seen.add(ident)
+                        desc = (item.get("content_description") or item.get("title") or "tenor-gif").strip()
+                        clean_name = re.sub(r"[^A-Za-z0-9._-]+", "-", desc).strip(".-")[:40] or "tenor"
+                        if not clean_name.endswith(".gif"):
+                            clean_name += ".gif"
+
+                        media = item.get("media", [{}])[0] or item.get("media_formats", {})
+                        thumb_info = (
+                            media.get("tinygif_transparent")
+                            or media.get("nanogif_transparent")
+                            or media.get("tinygif")
+                            or media.get("nanogif")
+                            or media.get("gif")
+                            or {}
+                        )
+                        full_info = (
+                            media.get("gif_transparent")
+                            or media.get("mediumgif_transparent")
+                            or media.get("tinygif_transparent")
+                            or media.get("nanogif_transparent")
+                            or media.get("gif")
+                            or media.get("mediumgif")
+                            or thumb_info
+                        )
+                        thumb_url = thumb_info.get("url") or ""
+                        full_url = full_info.get("url") or thumb_url
+
+                        if thumb_url:
+                            records.append({
+                                "id": ident,
+                                "name": clean_name,
+                                "description": desc,
+                                "path": thumb_url,
+                                "sourceUrl": full_url,
+                                "starred": False,
+                                "remote": True,
+                            })
+                            if len(records) >= 30:
+                                break
+                    if records:
+                        break
+            except Exception:
+                pass
+        if records:
+            break
+
+    # 2. Fallback regex extraction if state format changed
+    if not records:
+        matches = re.findall(r"https://media\.tenor\.com/[a-zA-Z0-9_\-]+/[a-zA-Z0-9_\-]+\.gif", html)
+        for url in matches:
+            if url not in seen:
+                seen.add(url)
+                ident = url.split("/")[-2] if len(url.split("/")) >= 2 else "tenor"
+                records.append({
+                    "id": ident,
+                    "name": f"tenor-{ident[:12]}.gif",
+                    "description": "Tenor GIF",
+                    "path": url,
+                    "sourceUrl": url,
+                    "starred": False,
+                    "remote": True,
+                })
+                if len(records) >= 30:
+                    break
+
+    print(json.dumps(records))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subcommands = parser.add_subparsers(dest="command", required=True)
+    subcommands.add_parser("bootstrap")
+    subcommands.add_parser("list")
+    for command in ("toggle", "preview", "delete"):
+        child = subcommands.add_parser(command)
+        child.add_argument("name")
+    subcommands.add_parser("import-clipboard")
+    import_url_parser = subcommands.add_parser("import-url")
+    import_url_parser.add_argument("url")
+    import_url_parser.add_argument("--star", action="store_true")
+    tenor = subcommands.add_parser("search-tenor")
+    tenor.add_argument("query")
+    tenor.add_argument("--page", type=int, default=1)
+    args = parser.parse_args()
+    try:
+        if args.command == "bootstrap":
+            return bootstrap()
+        if args.command == "list":
+            return list_gifs()
+        if args.command == "toggle":
+            return toggle(args.name)
+        if args.command == "delete":
+            return delete(args.name)
+        if args.command == "import-clipboard":
+            return import_clipboard()
+        if args.command == "import-url":
+            return import_url(args.url, args.star)
+        if args.command == "search-tenor":
+            return search_tenor(args.query, args.page)
+        return preview(args.name)
+    except (ValueError, FileNotFoundError, OSError) as error:
+        print(f"ffgif-manager: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
